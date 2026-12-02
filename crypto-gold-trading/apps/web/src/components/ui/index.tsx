@@ -117,7 +117,7 @@ export function DataNotice({ sources, warnings, className }: { sources?: (DataSo
       {items.map((it, i) => (
         <div key={i} className={cls("flex items-start gap-2 rounded-lg px-3 py-2 text-xs", it.tone === "bear" ? "bg-bear-soft text-bear" : it.tone === "gold" ? "bg-gold-soft text-gold" : "bg-[rgba(250,178,25,0.12)] text-warn")}>
           <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-          <span>{it.text}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{it.text}</span>
         </div>
       ))}
     </div>

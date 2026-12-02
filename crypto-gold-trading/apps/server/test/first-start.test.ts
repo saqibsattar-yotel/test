@@ -5,6 +5,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Candle } from "@terminal/core";
 
+// These tests cover the dollar-index history built from the FX archive, which is an option (the default is ECB reference rates).
+vi.hoisted(() => void (process.env.DOLLAR_INDEX_HISTORY = "archive"));
+
 const archive = vi.hoisted(() => {
   let open!: () => void;
   const gate = new Promise<void>((resolve) => (open = resolve));
@@ -98,10 +101,28 @@ describe("first start with an empty archive cache", () => {
     expect(verification.value).toMatchObject({ metal: "silver", warming: true, spot: { dukascopyLastClose: null, swissquote: { price: 48.63 }, tolerancePct: 1 } });
   });
 
-  it("omits the gold and silver quotes rather than inventing demo prices", async () => {
+  it("shows the live gold and silver prices at once, without a change figure and never as demo prices", async () => {
     const quotes = await settle(market.getQuotes(["XAUUSD", "XAGUSD"]));
     expect(quotes.error).toBeNull();
-    expect(quotes.value).toEqual([]);
+    expect(quotes.value?.map((q) => [q.assetId, q.price])).toEqual([["XAUUSD", 4010.5], ["XAGUSD", 48.63]]);
+    for (const q of quotes.value ?? []) {
+      expect(q.source.provider).toBe("swissquote");
+      expect(q.source.quality).not.toBe("demo");
+      // The previous close is still downloading: no change and no day range are claimed (never 0.00 %).
+      expect(q.change24h).toBeNull();
+      expect(q.changePct24h).toBeNull();
+      expect(q.high24h).toBeUndefined();
+      expect(q.source.note).toContain("previous close is still being downloaded");
+    }
+  });
+
+  it("stops waiting for the previous close after the first seconds: later price requests answer immediately", async () => {
+    await vi.advanceTimersByTimeAsync(10_000); // past the short grace period and the 5 s quote cache
+    const started = Date.now();
+    const quotes = await settle(market.getQuotes(["XAUUSD", "XAGUSD"]), 20);
+    expect(quotes.value).toHaveLength(2);
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(quotes.value?.every((q) => q.changePct24h === null)).toBe(true);
   });
 
   it("gives the gold/silver ratio from the live quotes at once, without its one-year range", async () => {
@@ -152,7 +173,7 @@ describe("first start with an empty archive cache", () => {
         // (the tokenised-gold lookup retries for a few seconds without a network before it gives up)
         const instruments = await settle(app.inject({ method: "GET", url: `/api/market/${metal}/instruments` }), 6000);
         expect(instruments.value?.statusCode).toBe(200);
-        expect(instruments.value?.json()).toMatchObject({ metal, warming: true, spot: null, futures: { quote: null } });
+        expect(instruments.value?.json()).toMatchObject({ metal, warming: true, spot: { quote: { price: metal === "gold" ? 4010.5 : 48.63, changePct24h: null } }, futures: { quote: null } });
       }
     } finally {
       await app.close();

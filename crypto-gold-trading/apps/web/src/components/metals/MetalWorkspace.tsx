@@ -90,14 +90,14 @@ export function MetalWorkspace({ metal }: { metal: Metal }) {
       {a && <DataNotice warnings={a.warnings} />}
 
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-        <Stat label={pair} value={q ? fmtPrice(q.price, ASSET) : "—"} delta={q ? fmtPct(q.changePct24h) : undefined} deltaTone={toneForChange(q?.changePct24h)} sub={q ? <span className="block whitespace-normal">{q.changePct24h === null ? "change and day range not available: the previous close has not been downloaded" : `vs previous close · day range ${fmtPrice(q.low24h, ASSET)} – ${fmtPrice(q.high24h, ASSET)}`}</span> : undefined} big>
+        <Stat label={pair} value={q ? fmtPrice(q.price, ASSET) : "—"} delta={q ? fmtPct(q.changePct24h) : undefined} deltaTone={toneForChange(q?.changePct24h)} sub={q ? <span className="block whitespace-normal">{q.changePct24h === null ? "change and day range not available: the previous close has not been downloaded" : q.low24h === undefined || q.high24h === undefined ? "vs previous close · day range follows with the intraday history" : `vs previous close · day range ${fmtPrice(q.low24h, ASSET)} – ${fmtPrice(q.high24h, ASSET)}`}</span> : undefined} big>
           {q && <SourceBadge source={q.source} compact />}
         </Stat>
         <Stat label="Daily trend" value={daily?.structure ? daily.structure.trend : "—"} delta={daily?.indicators ? `EMA ${daily.indicators.emaStack}` : undefined} deltaTone={daily?.indicators?.emaStack === "bullish" ? "bull" : daily?.indicators?.emaStack === "bearish" ? "bear" : "neutral"} sub={daily?.indicators ? `RSI ${fmtNum(daily.indicators.rsi14, 1)} · ${daily.indicators.close > daily.indicators.ema200 ? "above" : "below"} EMA200` : undefined} />
         <Stat label="Weekly bias" value={weekly ? weekly.bias : "—"} delta={weekly ? `${weekly.strength}%` : undefined} deltaTone={weekly?.bias === "bullish" ? "bull" : weekly?.bias === "bearish" ? "bear" : "neutral"} sub={weekly?.trend} />
         <Stat label={`${title} posture`} hint="Macro-technical composite: trend, dollar (measured correlation), real yields, momentum, volatility." value={posture.data ? (posture.data.result.score === null ? "UNKNOWN" : posture.data.result.score.toFixed(0)) : "—"} delta={posture.data?.result.zone} deltaTone={posture.data?.result.zone === "CONSTRUCTIVE" ? "bull" : posture.data?.result.zone === "DEFENSIVE" ? "bear" : "warning"} />
         <Stat label="Volatility" value={atr1h ? `${fmtPrice(atr1h, ASSET)} 1h ATR` : "—"} sub={a ? `4h ATR ${a.volatility.atrPct4h?.toFixed(2) ?? "—"}% · daily ${a.volatility.atrPct1d?.toFixed(2) ?? "—"}% · 30d RV ${a.volatility.realizedVol30dPct?.toFixed(0) ?? "—"}%` : undefined} />
-        <Stat label="US Dollar Index" hint="ICE DXY formula applied to live bank FX quotes (Swissquote); history from the Dukascopy FX archive. The index definition itself, not the licensed ICE print." value={dxy.data && Number.isFinite(dxy.data.value) ? fmtNum(dxy.data.value, 2) : macro.data?.dxy ? fmtNum(macro.data.dxy.latest, 2) : "—"} delta={macro.data?.dxy?.change20d !== null && macro.data?.dxy?.change20d !== undefined ? `${fmtSigned(macro.data.dxy.change20d, 2)} / 20d` : undefined} deltaTone={macro.data?.dxy?.change20d ? (macro.data.dxy.change20d > 0 ? "bear" : "bull") : "neutral"} sub={dxy.data?.archiveLastClose ? `archive close ${fmtNum(dxy.data.archiveLastClose.value, 2)} · ${fmtDateTime(dxy.data.archiveLastClose.time, tz)}` : undefined}>
+        <Stat label="US Dollar Index" hint={`ICE DXY formula applied to live bank FX quotes (Swissquote); daily history from ${dxy.data?.historySource === "archive" ? "the Dukascopy FX archive" : "ECB reference rates"}. The index definition itself, not the licensed ICE print.`} value={dxy.data && Number.isFinite(dxy.data.value) ? fmtNum(dxy.data.value, 2) : macro.data?.dxy ? fmtNum(macro.data.dxy.latest, 2) : "—"} delta={macro.data?.dxy?.change20d !== null && macro.data?.dxy?.change20d !== undefined ? `${fmtSigned(macro.data.dxy.change20d, 2)} / 20d` : undefined} deltaTone={macro.data?.dxy?.change20d ? (macro.data.dxy.change20d > 0 ? "bear" : "bull") : "neutral"} sub={dxy.data?.archiveLastClose ? `archive close ${fmtNum(dxy.data.archiveLastClose.value, 2)} · ${fmtDateTime(dxy.data.archiveLastClose.time, tz)}` : undefined}>
           {dxy.data ? <SourceBadge source={dxy.data.source} compact /> : macro.data?.dxy ? <SourceBadge source={macro.data.dxy.source} compact /> : null}
         </Stat>
       </div>
@@ -213,7 +213,7 @@ export function MetalWorkspace({ metal }: { metal: Metal }) {
               <div className="space-y-3">
                 <RegimeMeter score={posture.data.result.score} zone={posture.data.result.zone} components={posture.data.result.components} effectiveWeights={posture.data.result.effectiveWeights} />
                 {posture.data.notes.map((n, i) => (
-                  <p key={i} className="text-[11px] text-ink-3">• {n}</p>
+                  <p key={i} className="text-[11px] text-ink-3 [overflow-wrap:anywhere]">• {n}</p>
                 ))}
                 {metal === "silver" && <p className="text-[11px] text-ink-3">• Silver also follows gold and industrial demand, which this composite does not score. Read it next to the gold posture and the gold/silver ratio.</p>}
                 {narrative.data && <NarrativeBlock narrative={narrative.data.narrative} compact />}
@@ -250,8 +250,12 @@ export function MetalWorkspace({ metal }: { metal: Metal }) {
                   <p className="text-[10.5px] text-ink-3">
                     The close-based history is downloading in the background{dxy.data.archive && dxy.data.archive.total > 0 ? ` (${dxy.data.archive.done} of ${dxy.data.archive.total} files)` : ""}. The live value above is unaffected, and the macro row below uses the ECB reference-rate series until it is ready.
                   </p>
-                ) : (
+                ) : dxy.data.historySource === "archive" ? (
                   <p className="text-[10.5px] text-ink-3">{dxy.data.history1d.length} daily and {dxy.data.history1h.length} hourly closes from the archive.</p>
+                ) : dxy.data.history1d.length > 0 ? (
+                  <p className="text-[10.5px] text-ink-3">The sparkline is the same formula on {dxy.data.history1d.length} daily ECB reference rates (one fixing per business day): a reference series, not market closes.</p>
+                ) : (
+                  <p className="text-[10.5px] text-ink-3">The daily history (ECB reference rates) could not be fetched; the live value above is unaffected.</p>
                 )}
                 <p className="text-[10.5px] text-ink-3">Weights: EUR 57.6% · JPY 13.6% · GBP 11.9% · CAD 9.1% · SEK 4.2% · CHF 3.6%.</p>
               </div>
@@ -266,7 +270,7 @@ export function MetalWorkspace({ metal }: { metal: Metal }) {
                 <MacroRow s={macro.data.real10} unitDigits={2} invertTone highlight />
                 <MacroRow s={macro.data.curve} unitDigits={2} />
                 {macro.data.errors.map((e, i) => (
-                  <p key={i} className="text-[11px] text-warn">{e}</p>
+                  <p key={i} className="text-[11px] text-warn [overflow-wrap:anywhere]">{e}</p>
                 ))}
                 <p className="text-[10.5px] text-ink-3">Rising real yields raise {metal}'s opportunity cost; the relationship with the dollar is measured, not assumed (see posture component).</p>
               </div>
@@ -354,16 +358,18 @@ function RatioTile({ ratio }: { ratio: GoldSilverRatio | null }) {
 function VerificationPanel({ v, tz }: { v: MetalVerification; tz: string }) {
   const { id: assetId, pair } = metalInfo(v.metal);
   const spotRows = [
-    { name: "Swissquote · live BBO mid", price: v.spot.swissquote?.price, ts: v.spot.swissquote?.ts },
-    { name: "gold-api.com · independent feed", price: v.spot.goldApi?.price, ts: v.spot.goldApi?.ts },
-    { name: "Dukascopy archive · last hourly close", price: v.spot.dukascopyLastClose?.price, ts: v.spot.dukascopyLastClose?.ts },
-    { name: "Twelve Data", price: v.spot.twelveData?.price, ts: v.spot.twelveData?.ts },
+    { name: "Swissquote · live BBO mid", price: v.spot.swissquote?.price, ts: v.spot.swissquote?.ts, counted: true },
+    { name: "gold-api.com · independent feed", price: v.spot.goldApi?.price, ts: v.spot.goldApi?.ts, counted: true },
+    // An archive close that is too old to say anything about the current price is shown, but left out of the mean and the spread.
+    { name: "Dukascopy archive · last hourly close", price: v.spot.dukascopyLastClose?.price, ts: v.spot.dukascopyLastClose?.ts, counted: v.spot.dukascopyLastClose?.compared !== false },
+    { name: "Twelve Data", price: v.spot.twelveData?.price, ts: v.spot.twelveData?.ts, counted: true },
   ];
-  const present = spotRows.filter((r) => typeof r.price === "number");
+  const present = spotRows.filter((r) => typeof r.price === "number" && r.counted);
   const mean = present.length ? present.reduce((a, r) => a + (r.price as number), 0) / present.length : null;
   const dxyRows = [
     { name: "Live · ICE formula on Swissquote FX", value: v.dxy.live?.value, ts: v.dxy.live?.ts },
-    { name: "Dukascopy archive · last hourly close", value: v.dxy.archiveLastClose?.value, ts: v.dxy.archiveLastClose?.ts },
+    // The archive row only exists when the dollar-index history is built from the FX archive.
+    ...(v.dxy.comparedWith === "archive" ? [{ name: "Dukascopy archive · last hourly close", value: v.dxy.archiveLastClose?.value, ts: v.dxy.archiveLastClose?.ts }] : []),
     { name: `ECB fixings (daily reference) · ${v.dxy.syntheticEcb?.date ?? "—"}`, value: v.dxy.syntheticEcb?.value, ts: undefined },
   ];
   const tone = (s: MetalVerification["spot"]["status"]): Tone => (s === "verified" ? "bull" : s === "divergent" ? "bear" : "warning");
@@ -384,20 +390,28 @@ function VerificationPanel({ v, tz }: { v: MetalVerification; tz: string }) {
               <td className="py-1 text-ink-2">{r.name}</td>
               <td className="py-1 tabular text-right text-ink-1">{typeof r.price === "number" ? fmtPrice(r.price, assetId) : <span className="text-ink-3">unavailable</span>}</td>
               <td className="py-1 tabular text-right text-ink-3">{r.ts ? fmtDateTime(r.ts, tz) : "—"}</td>
-              <td className={cls("py-1 tabular text-right", typeof r.price === "number" && mean && Math.abs(((r.price - mean) / mean) * 100) > v.spot.tolerancePct / 2 ? "text-warn" : "text-ink-2")}>{typeof r.price === "number" && mean ? fmtPct(((r.price - mean) / mean) * 100, 3) : "—"}</td>
+              {typeof r.price === "number" && !r.counted ? (
+                <td className="py-1 text-right text-ink-3">too old · not counted</td>
+              ) : (
+                <td className={cls("py-1 tabular text-right", typeof r.price === "number" && mean && Math.abs(((r.price - mean) / mean) * 100) > v.spot.tolerancePct / 2 ? "text-warn" : "text-ink-2")}>{typeof r.price === "number" && mean ? fmtPct(((r.price - mean) / mean) * 100, 3) : "—"}</td>
+              )}
             </tr>
           ))}
         </tbody>
       </table>
       <p className="text-ink-3">
-        Max spread between sources <span className="tabular text-ink-1">{v.spot.maxDeviationPct !== null ? `${v.spot.maxDeviationPct.toFixed(3)}%` : "—"}</span> (verified up to {v.spot.tolerancePct}%) · {present.length} source{present.length === 1 ? "" : "s"} · {v.marketOpen ? "market open" : "market closed"} · checked {fmtAge(v.checkedAt)}
+        Max spread between sources <span className="tabular text-ink-1">{v.spot.maxDeviationPct !== null ? `${v.spot.maxDeviationPct.toFixed(3)}%` : "—"}</span> (verified up to {v.spot.tolerancePct}%) · {present.length} source{present.length === 1 ? "" : "s"} compared · {v.marketOpen ? "market open" : "market closed"} · checked {fmtAge(v.checkedAt)}
       </p>
       <div className="flex items-center gap-2">
         <span className="text-[11px] uppercase tracking-wider text-ink-3">US Dollar Index</span>
         <Badge tone={tone(v.dxy.status)} size="sm">
           {v.dxy.status}
         </Badge>
-        {v.dxy.maxDeviationPct !== null && <span className="text-ink-3">live vs archive {v.dxy.maxDeviationPct.toFixed(3)}%</span>}
+        {v.dxy.maxDeviationPct !== null && (
+          <span className="text-ink-3">
+            live vs {v.dxy.comparedWith === "archive" ? "archive" : "ECB fixing"} {v.dxy.maxDeviationPct.toFixed(3)}% (verified up to {v.dxy.tolerancePct}%)
+          </span>
+        )}
       </div>
       <table className="w-full">
         <tbody>

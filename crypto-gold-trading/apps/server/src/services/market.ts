@@ -84,7 +84,7 @@ export class MarketDataService {
       if (res.stale) warnings.push(`Serving cached candles from ${new Date(res.storedAt).toISOString()} — refresh failed: ${res.error}`);
       // A series with gaps is re-read soon, so the warning disappears as soon as the missing files have arrived.
       if (res.value.source.incomplete && !res.fromCache) cache.set(key, res.value, 30_000);
-      if (res.value.source.incomplete) warnings.push(`${resolveAsset(assetId).symbol} ${timeframe}: part of the price history could not be downloaded yet, so the series has gaps. It is completed automatically; setups are withheld until then.`);
+      if (res.value.source.incomplete) warnings.push(gapWarning(resolveAsset(assetId).symbol, [timeframe]));
       const source: DataSource = res.stale ? { ...res.value.source, quality: "stale", note: `${res.value.source.note ?? ""} Cached copy; upstream refresh failed.`.trim() } : res.value.source;
       return { candles: res.value.candles, source, assetId, timeframe, warnings };
     } catch (err) {
@@ -307,14 +307,23 @@ export class MarketDataService {
     return { series, weights, note: `${Object.keys(series).length} alts from CoinGecko top-40 (ex-stables/wrapped) with Binance daily closes` };
   }
 
-  /** `dxyWarming`: the close-based dollar-index history is still downloading, so `dxy` is the ECB reference-rate series for now. */
+  /**
+   * `dxy` is the daily dollar-index series: the ECB reference-rate series (labelled as such), or the
+   * close-based one when DOLLAR_INDEX_HISTORY=archive. `dxyWarming`: that close-based history is still
+   * downloading, so the ECB series stands in for now.
+   */
   async getMacro(): Promise<{ dxy: MacroSeries | null; dgs10: MacroSeries | null; dgs2: MacroSeries | null; real10: MacroSeries | null; curve: MacroSeries | null; errors: string[]; dxyWarming: boolean }> {
     const errors: string[] = [];
     const wrap = async <T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T | null> => {
       try {
-        return (await cache.getOrLoad(key, ttl, fn)).value;
+        const value = (await cache.getOrLoad(key, ttl, fn)).value;
+        clearReported(`macro:${key}`);
+        return value;
       } catch (err) {
-        errors.push(`${key}: ${(err as Error).message}`);
+        // The page gets a sentence it can show; the address that failed belongs in the terminal, once.
+        const reason = (err as Error).message;
+        reportOnce(`macro:${key}`, () => log.warn(`${key} failed: ${reason}`));
+        errors.push(`${MACRO_SERIES_NAMES[key] ?? key} could not be loaded (${reason.replace(/ (for|from) https?:\/\/\S+/g, "").slice(0, 160)}).`);
         return null;
       }
     };
@@ -328,7 +337,7 @@ export class MarketDataService {
       ]);
       const curve = dgs10 && dgs2 ? spreadSeries(dgs10, dgs2) : null;
       const realDxy = await getDxy().catch(() => null);
-      if (realDxy && realDxy.history1d.length > 20) {
+      if (realDxy?.historySource === "archive" && realDxy.history1d.length > 20) {
         const points = realDxy.history1d.map((c) => ({ date: new Date(c.time).toISOString().slice(0, 10), value: c.value }));
         const latest = points[points.length - 1].value;
         return { dxy: { id: "DXY", label: "US Dollar Index (DXY)", unit: "index", points, latest, change1d: points.length > 1 ? latest - points[points.length - 2].value : null, change20d: points.length > 20 ? latest - points[points.length - 21].value : null, source: realDxy.source }, dgs10, dgs2, real10, curve, errors, dxyWarming: !!realDxy?.historyWarming };
@@ -337,7 +346,7 @@ export class MarketDataService {
     }
     const [yields, real10, realDxy] = await Promise.all([wrap("treasury:yields", sixHours, getTreasuryYields), wrap("treasury:real", sixHours, getRealYields), getDxy().catch((err) => (errors.push(`dxy: ${(err as Error).message}`), null))]);
     let dxy: MacroSeries | null = null;
-    if (realDxy && realDxy.history1d.length > 20) {
+    if (realDxy?.historySource === "archive" && realDxy.history1d.length > 20) {
       const points = realDxy.history1d.map((c) => ({ date: new Date(c.time).toISOString().slice(0, 10), value: c.value }));
       const liveDate = new Date(realDxy.ts).toISOString().slice(0, 10);
       if (Number.isFinite(realDxy.value) && points[points.length - 1]?.date !== liveDate) points.push({ date: liveDate, value: realDxy.value });
@@ -354,6 +363,28 @@ export class MarketDataService {
       return null;
     }
   }
+}
+
+/** What each macro series is called when it cannot be loaded. */
+const MACRO_SERIES_NAMES: Record<string, string> = {
+  "treasury:yields": "US Treasury yields (10-year, 2-year)",
+  "treasury:real": "The US 10-year real yield (TIPS)",
+  "dxy:synthetic": "The dollar-index history (ECB reference rates)",
+  "fred:DGS10": "The US 10-year yield (FRED)",
+  "fred:DGS2": "The US 2-year yield (FRED)",
+  "fred:DFII10": "The US 10-year real yield (FRED)",
+  "fred:DTWEXBGS": "The broad dollar index (FRED)",
+};
+
+/**
+ * Said wherever a price series is shown that still has holes. One sentence however many timeframes are
+ * affected: a page that loads five timeframes of the same asset shows it once, not five times.
+ */
+export function gapWarning(symbol: string, timeframes: Timeframe[]): string {
+  const names = timeframes.length <= 1 ? timeframes.join("") : `${timeframes.slice(0, -1).join(", ")} and ${timeframes[timeframes.length - 1]}`;
+  return timeframes.length <= 1
+    ? `${symbol} ${names}: part of the price history could not be downloaded yet, so the series has gaps. It is completed automatically; setups are withheld until then.`
+    : `${symbol} ${names}: part of the price history could not be downloaded yet, so these series have gaps. They are completed automatically; setups are withheld until then.`;
 }
 
 function spreadSeries(a: MacroSeries, b: MacroSeries): MacroSeries {

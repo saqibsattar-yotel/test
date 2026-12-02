@@ -16,7 +16,7 @@ const settingsBody = z.object({
   followedTimeframes: z.array(z.enum(TIMEFRAMES as [Timeframe, ...Timeframe[]])).min(1).optional(),
   onboardingComplete: z.boolean().optional(),
   dashboardLayout: z.array(z.string()).optional(),
-  preferredInstrument: z.record(z.string()).optional(),
+  preferredInstrument: z.record(z.string(), z.string()).optional(),
   autoMonitorSetups: z.boolean().optional(),
 });
 

@@ -210,7 +210,7 @@ export function volatilityComponent(candles: Candle[]): ComponentResult {
   if (pct <= 1 / 3) [score, reading] = [70, "volatility compressed — trends often extend from compression"];
   else if (pct >= 2 / 3) [score, reading] = [35, "volatility elevated — wider stops, smaller size"];
   else [score, reading] = [55, "volatility normal"];
-  return { id, label: LABELS[id], weight: WEIGHTS[id], score, signal: `ATR(14) ${current.toFixed(2)}% of price, ${(pct * 100).toFixed(0)}th percentile of the last year — ${reading}`, dataAvailable: true, details: { atrPct: Math.round(current * 100) / 100, percentile1y: Math.round(pct * 100) / 100 } };
+  return { id, label: LABELS[id], weight: WEIGHTS[id], score, signal: `ATR(14) ${current.toFixed(2)}% of price, ${ordinal(Math.round(pct * 100))} percentile of the last year — ${reading}`, dataAvailable: true, details: { atrPct: Math.round(current * 100) / 100, percentile1y: Math.round(pct * 100) / 100 } };
 }
 
 export interface MetalRegimeResult {
@@ -254,4 +254,11 @@ export function analyzeMetalRegime(input: MetalRegimeInput): MetalRegimeResult {
 export function analyzeGoldRegime(input: GoldRegimeInput): GoldRegimeResult {
   const { goldDaily, ...rest } = input;
   return analyzeMetalRegime({ ...rest, metal: "gold", daily: goldDaily });
+}
+
+/** 1st, 2nd, 3rd, 4th … 11th, 12th, 13th … 21st, 62nd. */
+export function ordinal(n: number): string {
+  const tens = n % 100;
+  const suffix = tens >= 11 && tens <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
+  return `${n}${suffix}`;
 }

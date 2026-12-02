@@ -95,13 +95,27 @@ export async function buildServer(opts: { originPolicy?: OriginPolicy } = {}) {
   if (dist) {
     await app.register(fastifyStatic, { root: dist, prefix: "/" });
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith("/api/")) return reply.code(404).send({ error: "not found" });
+      if (!wantsAppShell(req.method, req.url)) return reply.code(404).send({ error: "not found" });
       return reply.sendFile("index.html");
     });
     log.info(`serving web app from ${dist}`);
   }
 
   return app;
+}
+
+/**
+ * What an address that matches no route and no file gets. Pages are routed in the browser, so a page
+ * address (/gold, /intelligence?tab=news) is answered with the app shell. Anything else is "not found":
+ * an API path, a request that is not a page load, or a missing file (an old script after an update must
+ * fail as a missing file, not arrive as an HTML page with status 200).
+ */
+export function wantsAppShell(method: string, url: string): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
+  const path = url.split(/[?#]/)[0];
+  if (path === "/api" || path.startsWith("/api/") || path.startsWith("/ws")) return false;
+  if (path.startsWith("/assets/")) return false;
+  return !/\.[a-z0-9]{1,8}$/i.test(path);
 }
 
 async function main() {

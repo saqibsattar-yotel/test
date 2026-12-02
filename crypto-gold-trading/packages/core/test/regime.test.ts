@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { analyzeCryptoRegime, fundingComponent, btcTrendComponent, dominanceComponent, analyzeGoldRegime, analyzeMetalRegime, explainMetalRegime, dominanceProxyFromCloses, demoCandles } from "../src";
+import { analyzeCryptoRegime, fundingComponent, btcTrendComponent, dominanceComponent, analyzeGoldRegime, analyzeMetalRegime, explainMetalRegime, dominanceProxyFromCloses, demoCandles, ordinal } from "../src";
 
 const rising = (n: number, start = 100, step = 0.3) => Array.from({ length: n }, (_, i) => start + i * step + Math.sin(i / 9) * 2);
 const falling = (n: number, start = 400, step = 0.3) => Array.from({ length: n }, (_, i) => start - i * step + Math.sin(i / 9) * 2);
@@ -139,5 +139,18 @@ describe("silver posture", () => {
     expect(r.score).toBeNull();
     expect(r.zone).toBe("UNKNOWN");
     expect(explainMetalRegime(r)[0]).toMatch(/^Silver posture: UNKNOWN/);
+  });
+});
+
+describe("ordinals in posture texts", () => {
+  it("writes 62nd, not 62th", () => {
+    expect([0, 1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 62, 75, 100, 101, 111].map(ordinal)).toEqual(["0th", "1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "62nd", "75th", "100th", "101st", "111th"]);
+  });
+
+  it("uses them for the volatility percentile", () => {
+    const result = analyzeMetalRegime({ metal: "gold", daily: demoCandles("XAUUSD", "1d", 420, Date.UTC(2026, 10, 2)), asOf: Date.UTC(2026, 10, 2) });
+    const volatility = result.components.find((c) => c.id === "volatility");
+    expect(volatility?.signal).toMatch(/\b\d+(st|nd|rd|th) percentile of the last year/);
+    expect(volatility?.signal).not.toMatch(/\b\d*(?<!1)[123]th percentile/); // 11th to 13th are right, 1th to 3th and 62th are not
   });
 });

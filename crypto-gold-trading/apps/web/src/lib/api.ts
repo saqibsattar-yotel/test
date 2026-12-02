@@ -452,8 +452,8 @@ export interface MetalVerification {
   checkedAt: number;
   marketOpen: boolean;
   warming?: boolean;
-  spot: { swissquote: { price: number; ts: number } | null; goldApi: { price: number; ts: number } | null; dukascopyLastClose: { price: number; ts: number } | null; twelveData: { price: number; ts: number } | null; maxDeviationPct: number | null; tolerancePct: number; status: "verified" | "divergent" | "insufficient" };
-  dxy: { live: { value: number; ts: number } | null; archiveLastClose: { value: number; ts: number } | null; syntheticEcb: { value: number; date: string } | null; maxDeviationPct: number | null; status: "verified" | "divergent" | "insufficient" };
+  spot: { swissquote: { price: number; ts: number } | null; goldApi: { price: number; ts: number } | null; dukascopyLastClose: { price: number; ts: number; compared?: boolean } | null; twelveData: { price: number; ts: number } | null; maxDeviationPct: number | null; tolerancePct: number; status: "verified" | "divergent" | "insufficient" };
+  dxy: { live: { value: number; ts: number } | null; archiveLastClose: { value: number; ts: number } | null; syntheticEcb: { value: number; date: string } | null; comparedWith: "archive" | "ecb"; tolerancePct: number; maxDeviationPct: number | null; status: "verified" | "divergent" | "insufficient" };
   notes: string[];
 }
 /** XAU/USD ÷ XAG/USD from the two spot quotes, with its place in the last year of daily closes. */
@@ -491,6 +491,8 @@ export interface DxyResponse {
   computedVsArchivePct: number | null;
   history1h: SeriesPoint[];
   history1d: SeriesPoint[];
+  /** Where the daily history comes from: ECB reference rates (the default) or closes from the FX archive. */
+  historySource: "archive" | "ecb";
   /** The close-based history is still being downloaded in the background; only the live value is available. */
   warming?: boolean;
   /** Download progress of the FX files that history is built from. */

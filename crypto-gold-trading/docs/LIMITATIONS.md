@@ -28,8 +28,10 @@ Both metals use the same sources and the same code path; everything in this sect
 - **Verification** compares Swissquote, gold-api.com (independent, keyless, unknown refresh cadence),
   the last Dukascopy hourly close and Twelve Data (if keyed). "Verified" means they agree within 0.5 %
   for gold and within 1.0 % for silver — it is a consistency check, not an official settlement price.
-  Silver's tolerance is wider because the archive row is an hourly close that can be an hour or two
-  old, and silver moves about twice as much as gold in that time.
+  Silver's tolerance is wider because the archive row is an hourly close that can be an hour or so
+  old, and silver moves about twice as much as gold in that time. An archive close more than 90
+  minutes older than the live quotes (newer archive files are missing) is shown but not counted: it
+  says nothing about the current price and would otherwise make agreeing sources look divergent.
 - **Twelve Data** (optional key) becomes the primary quote/candle source for XAU/USD and XAG/USD; the
   Dukascopy + Swissquote chain is then the fallback and a verification input. Both metals are requested
   with the same key, so a free-tier request limit is reached sooner than with gold alone; a refused or
@@ -62,12 +64,19 @@ Both metals use the same sources and the same code path; everything in this sect
   traded product holdings and supply/demand data are not available without a dedicated provider.
 
 ### US Dollar Index (DXY)
-- The live value applies the ICE formula to six live bank quotes (Swissquote); history applies the same
-  formula to the six Dukascopy archives (intersection of timestamps, bar closes). This is the index
-  **definition**, not the licensed ICE Data Services print; expect a difference of a few hundredths and
-  larger differences around the ICE settlement time (17:00 New York) versus UTC-midnight bars.
+- The live value applies the ICE formula to six live bank quotes (Swissquote). This is the index
+  **definition**, not the licensed ICE Data Services print; expect a difference of a few hundredths.
+- Daily history, by default: the same formula on the ECB's euro reference rates (via Frankfurter). The
+  ECB sets one fixing per business day in the early afternoon (Frankfurt time), so these are reference
+  values, not market closes: a day's value can differ from the close by that afternoon's move. The
+  series is labelled "synthetic" wherever it is shown, it feeds the dollar leg of the gold and silver
+  posture (20-day and 60-day changes, correlation), and the verification panels compare the live value
+  with the latest fixing (up to 1 % apart counts as agreeing, because the two are up to a day apart).
+- Daily history, with `DOLLAR_INDEX_HISTORY=archive`: the formula on the closes of the six pairs in the
+  Dukascopy archive (intersection of timestamps, UTC-midnight bars), plus hourly closes. More exact,
+  but it costs 30 to 170 archive files on a first start and six more per day, from an archive that
+  limits downloads per connection. That is why it is not the default.
 - Dukascopy's `USDIDX` instrument was probed and found to be a flat placeholder; it is not used.
-- The ECB-fixing synthetic DXY (Frankfurter) is kept only as a daily cross-check and is labelled as such.
 - With `FRED_API_KEY` the FRED broad trade-weighted dollar index remains available in the macro layer;
   it is a different index and is labelled separately.
 
@@ -81,31 +90,51 @@ Both metals use the same sources and the same code path; everything in this sect
   a survivorship bias for any multi-asset statistics.
 
 ### Archive loading and first start
-- Completed periods are cached as JSON under `data/cache/dukascopy/` and never re-fetched, so only
-  the first start on a machine downloads much: about 25 to 50 files each for gold and silver (more late
-  in a trading day, when today's completed hours are fetched one by one) and about 30 to 160 for the
-  dollar index (four completed months plus the days of the current month, for six FX pairs).
-  Afterwards the daily cost is one file per metal per trading hour and six FX files per day. An
-  installation that predates silver downloads the silver files once on its next start.
+- Completed periods are cached as JSON and never re-fetched. The cache is a per-user folder outside the
+  project (`~/Library/Caches/aurum-terminal/dukascopy` on macOS, `$XDG_CACHE_HOME` or
+  `~/.cache/aurum-terminal/dukascopy` on Linux, `%LOCALAPPDATA%\aurum-terminal\Cache\dukascopy` on
+  Windows; `ARCHIVE_CACHE_DIR` overrides it), shared by every copy of the project on the computer, so
+  a fresh clone downloads nothing again. Files that an earlier version stored under
+  `data/cache/dukascopy/` are still read and copied over. Only the first start on a machine downloads
+  much: about 25 to 50 files each for gold and silver (more late in a trading day, when today's
+  completed hours are fetched one by one). Afterwards the daily cost is one file per metal per trading
+  hour. With `DOLLAR_INDEX_HISTORY=archive` add about 30 to 170 FX files on the first start and six
+  per day. An installation that predates silver downloads the silver files once on its next start.
 - Order and pace: the metals before FX; among the metals, prices and intraday charts first, then
   hourly, then daily history, with gold ahead of silver inside each of those steps and recent files
-  before old ones; at most three downloads at a time (two for FX), one start per 150 ms for the metals
+  before old ones; at most three downloads at a time (two for FX), one start per 250 ms for the metals
   and per 350 ms for FX.
 - The archive limits how much one connection may download, and that limit is not published. When a
   download fails, the file is left alone for 30 seconds, then 1, 2, 4, 8 and at most 10 minutes. Five
   failures within 30 seconds pause every download for a minute (longer if the archive says so, and
   doubling up to 10 minutes while nothing at all gets through); afterwards downloads resume one at a
-  time at half the previous pace, which recovers only gradually. A first start on a connection that is
-  already being limited can therefore take many minutes; it completes by itself.
-- No request waits for a download. Gold and silver endpoints answer `202 Accepted` with
+  time at half the previous pace, which recovers only gradually. An explicit "too many requests"
+  answer (HTTP 429) pauses everything at once, for at least five minutes. A first start on a
+  connection that is already being limited can therefore take many minutes, or longer when the archive
+  has blocked the address for a while; it completes by itself once the archive answers again.
+  A running pause is noted next to the cached files, so a restarted server (development mode restarts
+  on every saved file) or a second copy of the project waits it out instead of asking again.
+- The limit is per internet connection, not per computer: other machines behind the same router
+  (including one running an older copy of this project that retried failed files in a loop) use up the
+  same allowance. The app cannot see or fix that; the only other source of gold and silver history is
+  Twelve Data with a `TWELVEDATA_API_KEY`.
+- The live gold and silver prices never wait for the archive: they are shown at once, and the change
+  against the previous close and the day range are added when that close has been downloaded (until
+  then they are left out, never shown as 0.00 %).
+- No other request waits for a download either. Gold and silver chart and analysis endpoints answer `202 Accepted` with
   `warming: true` after at most 2.5 seconds, the UI keeps its loading state and asks again, composite
   answers (overview, setups, intelligence) are returned without the part that is still downloading and
   refreshed every few seconds, and nothing is replaced by demo data while warming. One metal never
   waits for the other.
-- Gaps: a gold or silver series whose first load is missing files is held back for four minutes while
-  they are retried. After that it is served flagged as incomplete, with a visible warning, a
-  provisional posture for that metal and its setups forced to NO TRADE, until the missing files have
-  arrived.
+- Gaps: a gold or silver series whose first load is missing files is served flagged as incomplete,
+  with a visible warning, a provisional posture for that metal and its setups forced to NO TRADE, until
+  the missing files have arrived. When the missing files cover at most 5 % of the series' time span
+  (the newest hour or two of an intraday chart, a day of an hourly chart: the usual case on a start
+  with a filled cache) that happens at once; a series that is missing more is first held back for four
+  minutes while the files are retried. The first build of a series still waits for every file to
+  answer or fail, which can take up to about half a minute when the archive does not respond at all.
+  The quote shows no day range while the intraday series has a gap, and no change while one of the
+  last completed days is missing (a change against an older close would be wrong).
 - Nothing at all: if the archive has delivered none of a metal's history when those four minutes are
   over, that metal's charts, analysis, posture and setups answer "unavailable" with the reason (HTTP
   202 with `unavailable: true`, because the server keeps trying) until the archive responds; a notice
@@ -115,10 +144,10 @@ Both metals use the same sources and the same code path; everything in this sect
   history nor their price: the other half (the real price, or the real chart) is on the same screen and
   a synthetic stand-in next to it would mislead. `DEMO_MODE=force` shows labelled demo data for
   everything, metals included.
-- Dollar index: the close-based history is used only when every file of all six pairs is present.
-  Until then, and whenever the archive is unreachable, the index shows its live value and the analysis
-  uses the ECB reference-rate series (fixed at 14:15 CET, so its daily values differ slightly from
-  closes). The history ends at the last completed day; today is covered by the live value only.
+- Dollar index with `DOLLAR_INDEX_HISTORY=archive`: the close-based history is used only when every
+  file of all six pairs is present. Until then, and whenever the archive is unreachable, the index
+  shows its live value and the analysis uses the ECB reference-rate series. The history ends at the
+  last completed day; today is covered by the live value only.
 
 ## Analysis
 - The setup engine is deterministic and rule-based. Evidence-sufficiency thresholds (≥ 3 supporting

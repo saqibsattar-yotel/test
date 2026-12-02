@@ -149,6 +149,31 @@ describe("WarmSeries", () => {
       expect(series.incomplete).toBe(false);
     });
 
+    it("serves a first value with minor gaps at once, flagged incomplete, and completes it without being asked", async () => {
+      let whole = false;
+      const start = Date.now();
+      const series = new WarmSeries<string>("Gold history", async () => (whole ? { value: "whole", ttlMs: 60_000 } : { value: "nearly whole", ttlMs: 45_000, complete: false, minorGaps: true }), { partialAllowedAt: () => start + 240_000, rebuildMs: 10_000 });
+      await expect(series.get(2500)).resolves.toBe("nearly whole");
+      expect(series.incomplete).toBe(true);
+      whole = true; // the missing file arrives
+      await vi.advanceTimersByTimeAsync(45_001);
+      expect(series.peek()).toBe("whole");
+      expect(series.incomplete).toBe(false);
+    });
+
+    it("says that part has not arrived yet, not that it is a first download, while a gappy first value is held back", async () => {
+      const fresh = new WarmSeries<string>("Gold history", () => new Promise(() => undefined));
+      const early = fresh.get(1000).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await early).message).toContain("is being downloaded for the first time on this machine");
+
+      const held = new WarmSeries<string>("Gold history", async () => ({ value: "gappy", ttlMs: 45_000, complete: false }), { partialAllowedAt: () => Infinity, rebuildMs: 10_000 });
+      const waiting = held.get(1000).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await waiting).message).toBe("Gold history is still being downloaded: part of it has not arrived yet.");
+      held.dispose();
+    });
+
     it("never serves a gappy first value when told not to", async () => {
       let n = 0;
       let whole = false;

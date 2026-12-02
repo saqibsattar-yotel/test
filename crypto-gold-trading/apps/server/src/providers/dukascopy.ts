@@ -9,7 +9,8 @@
  *   {inst}/{year}/{month0}/{day}/{HH}h_ticks.bi5        ticks for a completed hour
  * Candle record (24 B): time offset s, open, close, low, high (int32 × decimals), volume f32.
  * Tick record (20 B): time offset ms, ask, bid (int32 × decimals), askVol f32, bidVol f32.
- * Completed-period files are immutable and are cached on disk as decoded JSON.
+ * Completed-period files are immutable and are cached on disk as decoded JSON, in a per-user folder
+ * outside the project (config.archiveCacheDir), so no copy of the project downloads a file twice.
  *
  * The archive limits how much one address may download, so the client never hammers it:
  *  - at most three downloads at a time (two of them FX, which is background work), spaced out,
@@ -18,6 +19,9 @@
  *  - when failures cluster, every download is paused for a cool-down and then resumed one at a time
  *    and at half the previous pace; the pace speeds up again only gradually while downloads succeed.
  *    If nothing at all succeeds between two pauses (an outage), the pause doubles, up to 10 minutes;
+ *  - "too many requests" (HTTP 429) pauses everything at once, for at least five minutes;
+ *  - a pause is written next to the cached files, so a restarted server (development mode restarts on
+ *    every saved file) or another copy of the project keeps to it instead of asking the archive again;
  *  - failures are reported as a few summary lines, not once per file.
  */
 import fs from "node:fs/promises";
@@ -38,9 +42,11 @@ const UA = "CryptoGoldTerminal/0.2 (research; dukascopy historical feed)";
 export const DECIMALS: Record<string, number> = { XAUUSD: 1000, XAGUSD: 1000, EURUSD: 100000, GBPUSD: 100000, USDCAD: 100000, USDSEK: 100000, USDCHF: 100000, USDJPY: 1000 };
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
+/** What a month file covers, near enough for saying how much of a series is missing. */
+const MONTH = 30 * DAY;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** The archive answered with a status other than 200 or 404 (typically 503 when it is limiting downloads). */
+/** The archive answered with a status other than 200 or 404 (503 or 429 when it is limiting downloads). */
 export class ArchiveHttpError extends Error {
   constructor(
     readonly status: number,
@@ -135,6 +141,8 @@ export function decodeTicksToMinutes(buf: Buffer, baseTime: number, decimals: nu
 export interface ArchiveOptions {
   /** Directory for decoded immutable files; null disables the disk cache (tests). */
   cacheDir?: string | null;
+  /** Further directories that may already hold decoded files (an older cache location). Read, never written. */
+  fallbackCacheDirs?: string[];
   /** Downloads one file: the bytes, or null when the archive answers 404 (not published). */
   fetchFile?: (relPath: string, timeoutMs: number) => Promise<Buffer | null>;
   log?: { debug: (m: string) => void; info: (m: string) => void; warn: (m: string) => void };
@@ -158,6 +166,8 @@ export interface ArchiveOptions {
   breakerWindowMs?: number;
   coolDownBaseMs?: number;
   coolDownMaxMs?: number;
+  /** The shortest pause after the archive says "too many requests" (HTTP 429), whatever came before. */
+  rateLimitCoolDownMs?: number;
   /** After a pause downloads run one at a time until this many succeed in a row. */
   recoverySuccesses?: number;
 }
@@ -166,6 +176,8 @@ export interface SeriesBuild {
   candles: Candle[];
   /** Files that could not be loaded this time (a "not published" 404 does not count). */
   missing: number;
+  /** The time those files cover (an hour for an hourly tick file, a day for a day file, about 30 days for a month file). */
+  missingMs: number;
 }
 
 export interface ArchiveClassProgress {
@@ -214,6 +226,10 @@ function isDroppedConnection(err: unknown): boolean {
 
 export class DukascopyClient {
   private readonly o: Required<Omit<ArchiveOptions, "cacheDir">> & { cacheDir: string | null };
+  /** Where decoded files are kept (null when the disk cache is off). */
+  get cacheDir(): string | null {
+    return this.o.cacheDir;
+  }
   private inflight = new Map<string, Promise<Candle[] | null>>();
   private memo = new Map<string, { at: number; value: Candle[] | null }>();
   /** Files whose last download failed: when they may be tried again. */
@@ -238,18 +254,22 @@ export class DukascopyClient {
   private resumeTimer: ReturnType<typeof setTimeout> | null = null;
   private hadOutstanding = false;
   private lastStillRefusingLog = 0;
+  private cacheWriteFailed = false;
+  /** Reading the pause an earlier process left behind: done once, before the first download. */
+  private pauseRestored: Promise<void> | null = null;
   /** Network activity since start (cache hits are not counted). */
   readonly stats = { downloaded: 0, failedAttempts: 0 };
 
   constructor(options: ArchiveOptions = {}) {
     this.o = {
-      cacheDir: options.cacheDir === undefined ? path.join(config.dataDir, "cache", "dukascopy") : options.cacheDir,
+      cacheDir: options.cacheDir === undefined ? config.archiveCacheDir : options.cacheDir,
+      fallbackCacheDirs: options.fallbackCacheDirs ?? (options.cacheDir === undefined ? config.archiveCacheFallbackDirs : []),
       fetchFile: options.fetchFile ?? fetchArchiveFile,
       log: options.log ?? logger("dukascopy"),
       random: options.random ?? Math.random,
       concurrency: options.concurrency ?? 3,
       backgroundConcurrency: options.backgroundConcurrency ?? 2,
-      minIntervalMs: options.minIntervalMs ?? 150,
+      minIntervalMs: options.minIntervalMs ?? 250,
       backgroundIntervalMs: options.backgroundIntervalMs ?? 350,
       maxIntervalMs: options.maxIntervalMs ?? 5_000,
       requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
@@ -260,6 +280,7 @@ export class DukascopyClient {
       breakerWindowMs: options.breakerWindowMs ?? 30_000,
       coolDownBaseMs: options.coolDownBaseMs ?? 60_000,
       coolDownMaxMs: options.coolDownMaxMs ?? 10 * 60_000,
+      rateLimitCoolDownMs: options.rateLimitCoolDownMs ?? 5 * 60_000,
       recoverySuccesses: options.recoverySuccesses ?? 3,
     };
     this.pace = this.o.minIntervalMs;
@@ -360,6 +381,7 @@ export class DukascopyClient {
     if (this.state === "recovering" && ++this.recoveryStreak >= this.o.recoverySuccesses) {
       this.state = "ok";
       this.o.log.info("archive downloads are back to normal");
+      void this.writePauseFile(null);
     }
     if (this.hadOutstanding && this.failing.size === 0) {
       this.hadOutstanding = false;
@@ -376,14 +398,18 @@ export class DukascopyClient {
     const backoff = Math.min(this.o.backoffMaxMs, this.o.backoffBaseMs * 2 ** (failures - 1)) * (0.85 + 0.3 * this.o.random());
     this.failing.set(key, { failures, retryAt: now + backoff, message: err.message });
     this.hadOutstanding = true;
-    this.o.log.debug(`download failed (attempt ${failures}), next try in ${fmtDuration(backoff)}: ${err.message}`);
+    // "fetch failed" alone says nothing: the cause tells a connection that timed out from one that was reset or a name that did not resolve.
+    const cause = (err as { cause?: { code?: string } }).cause?.code;
+    this.o.log.debug(`download failed (attempt ${failures}), next try in ${fmtDuration(backoff)}: ${err.message}${cause ? ` (${cause})` : ""}`);
     this.recentFailures = this.recentFailures.filter((t) => now - t < this.o.breakerWindowMs);
     this.recentFailures.push(now);
-    if (this.state === "recovering" || this.recentFailures.length >= this.o.breakerFailures) this.pause(now, err instanceof ArchiveHttpError ? err.retryAfterMs : null);
+    // "Too many requests" is the archive saying so in as many words: stop at once instead of collecting more refusals.
+    const rateLimited = err instanceof ArchiveHttpError && err.status === 429;
+    if (this.state === "recovering" || rateLimited || this.recentFailures.length >= this.o.breakerFailures) this.pause(now, err instanceof ArchiveHttpError ? err.retryAfterMs : null, rateLimited);
   }
 
   /** The archive is refusing or dropping downloads: stop asking for a while instead of making it worse. */
-  private pause(now: number, retryAfterMs: number | null = null) {
+  private pause(now: number, retryAfterMs: number | null = null, rateLimited = false) {
     if (this.state === "paused") return;
     // Refused although some downloads worked since the last pause: the archive is limiting, so slow down.
     // Nothing worked at all: it is down or blocking, so wait longer each time.
@@ -391,25 +417,87 @@ export class DukascopyClient {
     this.trips++;
     this.successesSincePause = 0;
     this.pace = Math.min(this.o.maxIntervalMs, Math.max(this.pace, 250) * 2);
-    const coolDown = Math.max(Math.min(this.o.coolDownMaxMs, this.o.coolDownBaseMs * 2 ** this.pausesWithoutProgress), retryAfterMs ?? 0);
+    const coolDown = Math.max(Math.min(this.o.coolDownMaxMs, this.o.coolDownBaseMs * 2 ** this.pausesWithoutProgress), retryAfterMs ?? 0, rateLimited ? this.o.rateLimitCoolDownMs : 0);
     this.state = "paused";
     this.pausedUntil = now + coolDown;
     this.recentFailures = [];
     this.recoveryStreak = 0;
     const outstanding = `${this.failing.size} file${this.failing.size === 1 ? "" : "s"} outstanding, retried automatically`;
-    if (this.trips === 1) this.o.log.warn(`the archive is refusing or dropping downloads; pausing all archive downloads for ${fmtDuration(coolDown)} (${outstanding})`);
+    if (this.trips === 1) this.o.log.warn(`${rateLimited ? "the archive says this address has asked for too much (HTTP 429)" : "the archive is refusing or dropping downloads"}; pausing all archive downloads for ${fmtDuration(coolDown)} (${outstanding})`);
     else if (now - this.lastStillRefusingLog > 30 * 60_000) {
       this.lastStillRefusingLog = now;
       this.o.log.info(`the archive is still refusing downloads; next try in ${fmtDuration(coolDown)} (${outstanding})`);
     } else this.o.log.debug(`archive paused again for ${fmtDuration(coolDown)}`);
+    this.scheduleResume(coolDown);
+    void this.writePauseFile({ until: this.pausedUntil, pausesWithoutProgress: this.pausesWithoutProgress, pace: this.pace });
+  }
+
+  private scheduleResume(afterMs: number) {
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
       this.state = "recovering";
       this.pausedUntil = 0;
       this.pump();
-    }, coolDown);
+    }, afterMs);
     (this.resumeTimer as { unref?: () => void }).unref?.();
+  }
+
+  private pauseFile(): string | null {
+    return this.o.cacheDir ? path.join(this.o.cacheDir, "paused.json") : null;
+  }
+
+  /** Records the pause (or, with null, its end) for the next process that starts. Best effort: it is only a courtesy to the archive. */
+  private async writePauseFile(pause: { until: number; pausesWithoutProgress: number; pace: number } | null): Promise<void> {
+    const file = this.pauseFile();
+    if (!file) return;
+    try {
+      if (pause === null) return await fs.rm(file, { force: true });
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, JSON.stringify(pause));
+    } catch {
+      /* without the note a restart simply finds out for itself */
+    }
+  }
+
+  /**
+   * Takes over a pause that is still running: the archive was refusing this address a moment ago, so a
+   * process that has only just started waits it out as well, and carries on from the same slowed-down pace.
+   */
+  private async restorePause(): Promise<void> {
+    const file = this.pauseFile();
+    if (!file) return;
+    try {
+      const saved = JSON.parse(await fs.readFile(file, "utf8")) as { until?: unknown; pausesWithoutProgress?: unknown; pace?: unknown };
+      const now = Date.now();
+      const until = typeof saved.until === "number" ? saved.until : 0;
+      // A pause can be ten minutes at most (an hour if the archive asked for it): anything longer is not ours.
+      if (until <= now || until - now > 3_600_000 || this.state !== "ok") return;
+      this.state = "paused";
+      this.pausedUntil = until;
+      this.trips = 1; // already announced by the process that ran into it
+      this.pausesWithoutProgress = typeof saved.pausesWithoutProgress === "number" ? Math.max(0, Math.min(10, saved.pausesWithoutProgress)) : 0;
+      if (typeof saved.pace === "number") this.pace = Math.min(this.o.maxIntervalMs, Math.max(this.o.minIntervalMs, saved.pace));
+      this.o.log.info(`the archive was refusing downloads before this start; archive downloads stay paused for another ${fmtDuration(until - now)}`);
+      this.scheduleResume(until - now);
+    } catch {
+      /* no pause on record */
+    }
+  }
+
+  /** Writes one decoded file to the cache: to a temporary name first, so another copy of the project never reads half a file. */
+  private async saveToCache(file: string, text: string): Promise<void> {
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(tmp, text);
+      await fs.rename(tmp, file);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+      // Without the cache everything still works; the file is only downloaded again after a restart. Said once, not per file.
+      if (!this.cacheWriteFailed) this.o.log.warn(`downloaded history cannot be saved in ${this.o.cacheDir}: ${(err as Error).message}. It will be downloaded again after a restart; set ARCHIVE_CACHE_DIR to a folder that can be written`);
+      this.cacheWriteFailed = true;
+    }
   }
 
   /**
@@ -427,18 +515,25 @@ export class DukascopyClient {
     const existing = this.inflight.get(key);
     if (existing) return existing;
     const p = (async () => {
-      const file = this.o.cacheDir ? path.join(this.o.cacheDir, instrument, relPath.replace(/\//g, "_") + ".json") : null;
-      if (immutable && file) {
-        try {
-          const cached = JSON.parse(await fs.readFile(file, "utf8")) as { candles: Candle[] | null };
-          this.memo.set(key, { at: Date.now(), value: cached.candles });
-          return cached.candles;
-        } catch {
-          /* not cached */
+      const fileName = path.join(instrument, relPath.replace(/\//g, "_") + ".json");
+      const file = this.o.cacheDir ? path.join(this.o.cacheDir, fileName) : null;
+      if (immutable) {
+        for (const dir of [...(this.o.cacheDir ? [this.o.cacheDir] : []), ...this.o.fallbackCacheDirs]) {
+          try {
+            const text = await fs.readFile(path.join(dir, fileName), "utf8");
+            const cached = JSON.parse(text) as { candles: Candle[] | null };
+            this.memo.set(key, { at: Date.now(), value: cached.candles });
+            // Found in the older location only: keep a copy in the shared folder for the other copies of the project.
+            if (file && dir !== this.o.cacheDir) void this.saveToCache(file, text);
+            return cached.candles;
+          } catch {
+            /* not cached here */
+          }
         }
       }
       const cls = classOf(instrument);
       this.needed[cls].add(key);
+      await (this.pauseRestored ??= this.restorePause());
       const failed = this.failing.get(key);
       if (failed && Date.now() < failed.retryAt) throw new ArchiveMiss(failed.message);
       if (this.pausedUntil > Date.now()) throw new ArchiveMiss("archive downloads are paused");
@@ -457,14 +552,7 @@ export class DukascopyClient {
       this.memo.set(key, { at: Date.now(), value });
       this.completed[cls].add(key);
       // Persist decoded immutable files; a 404 is persisted only once the period is comfortably in the past.
-      if (immutable && file && (value !== null || periodEnd < Date.now() - 3 * DAY)) {
-        try {
-          await fs.mkdir(path.dirname(file), { recursive: true });
-          await fs.writeFile(file, JSON.stringify({ candles: value }));
-        } catch (err) {
-          this.o.log.warn(`cache write failed: ${(err as Error).message}`);
-        }
-      }
+      if (immutable && file && (value !== null || periodEnd < Date.now() - 3 * DAY)) await this.saveToCache(file, JSON.stringify({ candles: value }));
       return value;
     })().finally(() => this.inflight.delete(key));
     this.inflight.set(key, p);
@@ -488,8 +576,11 @@ export class DukascopyClient {
     return this.load(instrument, `${d.getUTCFullYear()}/${String(d.getUTCMonth()).padStart(2, "0")}/${String(d.getUTCDate()).padStart(2, "0")}/${String(d.getUTCHours()).padStart(2, "0")}h_ticks.bi5`, hourStart, "ticks", hourStart + HOUR < now - 15 * 60_000, hourStart + HOUR);
   }
 
-  /** Awaits a set of file loads; a failed one leaves a gap and is counted, it does not fail the series. */
-  private async collect(loads: Promise<Candle[] | null>[]): Promise<SeriesBuild> {
+  /**
+   * Awaits a set of file loads that each cover `periodMs`; a failed one leaves a gap and is counted, it
+   * does not fail the series.
+   */
+  private async collect(loads: Promise<Candle[] | null>[], periodMs: number): Promise<SeriesBuild> {
     const settled = await Promise.allSettled(loads);
     const candles: Candle[] = [];
     let missing = 0;
@@ -497,7 +588,7 @@ export class DukascopyClient {
       if (r.status === "rejected") missing++;
       else if (r.value) candles.push(...r.value);
     }
-    return { candles, missing };
+    return { candles, missing, missingMs: missing * periodMs };
   }
 
   /**
@@ -507,16 +598,16 @@ export class DukascopyClient {
    */
   async minuteSeries(instrument: string, from: number, now: number, opts: { today?: boolean } = {}): Promise<SeriesBuild> {
     const todayStart = Math.floor(now / DAY) * DAY;
-    const loads: Promise<Candle[] | null>[] = [];
+    const days: Promise<Candle[] | null>[] = [];
+    const hours: Promise<Candle[] | null>[] = [];
     // Saturdays never trade (spot metals and FX close Friday 22:00 UTC): no request at all.
-    for (let d = Math.floor(from / DAY) * DAY; d < todayStart; d += DAY) if (new Date(d).getUTCDay() !== 6) loads.push(this.dayMinuteFile(instrument, d, now));
+    for (let d = Math.floor(from / DAY) * DAY; d < todayStart; d += DAY) if (new Date(d).getUTCDay() !== 6) days.push(this.dayMinuteFile(instrument, d, now));
     if (opts.today !== false) {
       const currentHour = Math.floor(now / HOUR) * HOUR;
-      for (let h = todayStart; h < currentHour; h += HOUR) if (isSpotMarketOpen(h)) loads.push(this.hourTickFile(instrument, h, now));
+      for (let h = todayStart; h < currentHour; h += HOUR) if (isSpotMarketOpen(h)) hours.push(this.hourTickFile(instrument, h, now));
     }
-    const build = await this.collect(loads);
-    build.candles.sort((a, b) => a.time - b.time);
-    return build;
+    const [completedDays, today] = await Promise.all([this.collect(days, DAY), this.collect(hours, HOUR)]);
+    return joined([...completedDays.candles, ...today.candles].sort((a, b) => a.time - b.time), completedDays, today);
   }
 
   /** Hourly candles for the last `months` completed months (month files) plus the current month (minute data). */
@@ -529,8 +620,8 @@ export class DukascopyClient {
       const m = new Date(Date.UTC(curYear, curMonth - k, 1));
       loads.push(this.monthHourFile(instrument, m.getUTCFullYear(), m.getUTCMonth(), now));
     }
-    const [completed, current] = await Promise.all([this.collect(loads), this.minuteSeries(instrument, Date.UTC(curYear, curMonth, 1), now, opts)]);
-    return { candles: dedupe([...completed.candles, ...aggregate(current.candles, HOUR)]), missing: completed.missing + current.missing };
+    const [completed, current] = await Promise.all([this.collect(loads, MONTH), this.minuteSeries(instrument, Date.UTC(curYear, curMonth, 1), now, opts)]);
+    return joined(dedupe([...completed.candles, ...aggregate(current.candles, HOUR)]), completed, current);
   }
 
   /** Daily candles for roughly the last `years` years (year files, then this year's months, then this month). */
@@ -539,15 +630,20 @@ export class DukascopyClient {
     const curYear = d.getUTCFullYear();
     const yearLoads = Array.from({ length: years }, (_, i) => this.dayFile(instrument, curYear - years + i, now));
     const monthLoads = Array.from({ length: d.getUTCMonth() }, (_, m) => this.monthHourFile(instrument, curYear, m, now));
-    const [yearly, monthly, current] = await Promise.all([this.collect(yearLoads), this.collect(monthLoads), this.minuteSeries(instrument, Date.UTC(curYear, d.getUTCMonth(), 1), now, opts)]);
-    return { candles: dedupe([...yearly.candles, ...aggregate(monthly.candles, DAY), ...aggregate(current.candles, DAY)]), missing: yearly.missing + monthly.missing + current.missing };
+    const [yearly, monthly, current] = await Promise.all([this.collect(yearLoads, 365 * DAY), this.collect(monthLoads, MONTH), this.minuteSeries(instrument, Date.UTC(curYear, d.getUTCMonth(), 1), now, opts)]);
+    return joined(dedupe([...yearly.candles, ...aggregate(monthly.candles, DAY), ...aggregate(current.candles, DAY)]), yearly, monthly, current);
   }
 
   /** Daily candles for the last `months` completed months plus the current month: no year files needed. */
   async recentDailySeries(instrument: string, months: number, now: number, opts: { today?: boolean } = {}): Promise<SeriesBuild> {
     const hourly = await this.hourlySeries(instrument, months, now, opts);
-    return { candles: aggregate(hourly.candles, DAY), missing: hourly.missing };
+    return joined(aggregate(hourly.candles, DAY), hourly);
   }
+}
+
+/** One series out of several parts: the given candles, and what the parts are missing between them. */
+function joined(candles: Candle[], ...parts: SeriesBuild[]): SeriesBuild {
+  return { candles, missing: parts.reduce((n, p) => n + p.missing, 0), missingMs: parts.reduce((n, p) => n + p.missingMs, 0) };
 }
 
 export function aggregate(candles: Candle[], bucketMs: number): Candle[] {

@@ -18,7 +18,9 @@ Architecture and risk methodology are adapted from
 
 ## Quick start
 
-Requires Node.js 20 or newer (`nvm use` picks it up from `.nvmrc`). Nothing else: no database, no
+Requires Node.js 20 or newer; Node 24, the current long-term-support release, is recommended
+(`nvm use` picks it up from `.nvmrc`). Node 20 is past its end of life: it still runs everything, but
+`npm install` prints one "unsupported engine" warning there, for a dependency that asks for Node 22. Nothing else: no database, no
 API keys, no `.env` needed. A fresh clone runs on macOS, Linux and Windows with:
 
 ```bash
@@ -33,9 +35,12 @@ First start on a new computer: crypto is live within seconds. Spot gold and silv
 downloaded once in the background from a public archive (usually well under a minute). The app stays
 fully usable meanwhile, shows a "First start on this computer" notice with progress until both metals
 are ready, and fills the gold and silver panels in as each part arrives (prices and intraday charts
-first, gold before silver). The dollar-index history follows quietly afterwards; until it is there the
-dollar index shows its live value and uses ECB reference rates for history. Everything is cached under
-`data/cache/`, so later starts are instant.
+first, gold before silver). The downloaded history is kept in a per-user cache folder outside the
+project (`~/Library/Caches/aurum-terminal` on macOS, `~/.cache/aurum-terminal` on Linux,
+`%LOCALAPPDATA%\aurum-terminal\Cache` on Windows; change it with `ARCHIVE_CACHE_DIR`), so later starts
+are instant and a fresh clone or a second copy of the project on the same computer downloads nothing
+again. The dollar index shows its live value from bank FX quotes; its daily history comes from ECB
+reference rates and needs no archive download.
 
 An installation that was set up before silver was added downloads the silver history once on its next
 start, and gets XAG/USD next to XAU/USD in the followed assets and the watchlist (once; removing it
@@ -44,8 +49,14 @@ afterwards sticks).
 The archive limits how much one internet connection may download. If it refuses or drops downloads,
 the app does not hammer it: a failed file is retried after 30 seconds, then 1, 2, 4, 8 and at most
 10 minutes; a burst of failures pauses all downloads for a while and halves the pace afterwards. The
-terminal shows a line or two about it, not one per file. Gold or silver history that still has gaps
-after a few minutes is shown flagged, and trade setups for that metal are withheld until it is
+If the archive answers "too many requests" (HTTP 429), all downloads stop at once for at least five
+minutes, and a restart during a pause keeps to it. Live gold and silver prices do not depend on the
+archive and are shown throughout. The terminal shows a line or two about it, not one per file. Other computers on the same
+internet connection count towards the same limit: a second machine running an old copy of this project
+(before the retry fix) can keep the whole connection limited, so update or stop it.
+Gold or silver history that is only missing a small part (typically the newest hour, on a start
+with a filled cache) is shown at once, flagged as having a gap; history that is missing a lot is held
+back for a few minutes first. Either way trade setups for that metal are withheld until it is
 complete. If none of it could be downloaded at all, the metal's charts and analysis say "unavailable"
 with the reason (never a demo chart), its live price keeps working, and everything fills in by itself
 when the archive answers. With a `TWELVEDATA_API_KEY` gold and silver quotes and charts come from Twelve Data first
@@ -101,8 +112,8 @@ metals, never a token, an ETF or a futures contract standing in for them.
 | Fear & Greed | alternative.me |
 | Spot gold (XAU/USD) and spot silver (XAG/USD) quotes & history | **Dukascopy historical archive** (bid candles, minute → daily) + **Swissquote public BBO** live sampling; cross-checked against gold-api.com on the Gold and Silver pages. PAXG is listed separately as tokenised gold and is never used for XAU/USD, and nothing stands in for XAG/USD; COMEX GC/MGC and SI/SIL are specs-only (no keyless live feed) |
 | Gold/silver ratio | The two spot quotes divided (XAU/USD ÷ XAG/USD), with its place in the last year of daily closes from the same archive |
-| Treasury yields, real yields | home.treasury.gov daily XML feeds |
-| US Dollar Index | **ICE formula on the six constituent FX rates** — Swissquote live quotes now, Dukascopy FX archives for history (labelled "computed, not the ICE print"); ECB-fixing version kept as a daily cross-check |
+| Treasury yields, real yields | home.treasury.gov daily rate files (one CSV per year, official end-of-day values) |
+| US Dollar Index | **ICE formula on the six constituent FX rates** — Swissquote live quotes for the value now (labelled "computed, not the ICE print"); daily history from the same formula on ECB reference rates, labelled as a reference series. `DOLLAR_INDEX_HISTORY=archive` builds the history from Dukascopy FX closes instead (30 to 170 more archive files on a first start) |
 | Economic calendar | Fed / BLS / BEA published schedules (`data/official-schedule.json`) + Forex Factory weekly feed for forecast/previous |
 | News | Publisher RSS feeds |
 | AI narratives | Deterministic rule-based explainer, labelled as such |
@@ -115,6 +126,8 @@ metals, never a token, an ETF or a futures contract standing in for them.
 | `FRED_API_KEY` | FRED DGS10 / DGS2 / DFII10 and the broad dollar index. Free key: sign in at [fredaccount.stlouisfed.org/apikeys](https://fredaccount.stlouisfed.org/apikeys) and request one |
 | `ANTHROPIC_API_KEY` (+ `ANTHROPIC_MODEL`, default `claude-opus-5-5`) | Claude-written narratives from the computed fact sheet, with numeric grounding checks |
 | `CALENDAR_FF_FEED=false` | Disable the Forex Factory feed |
+| `ARCHIVE_CACHE_DIR` | Where downloaded gold and silver history is kept (default: the per-user cache folder named above, shared by every copy of the project). `./data/cache/dukascopy` keeps it inside the project |
+| `DOLLAR_INDEX_HISTORY=archive` | Dollar-index history from the closes of the six FX pairs in the Dukascopy archive instead of ECB reference rates. More exact daily values, many more archive downloads |
 | `ALLOWED_ORIGINS` | Extra browser origins allowed to call the API, comma-separated (for a LAN device, custom hostname or reverse proxy). Pages served from this machine are always allowed; every other website is refused |
 | `DEMO_MODE=auto\|force\|off` | `auto` falls back to labelled demo data for a coin only when all its providers fail; gold and silver are never replaced by demo data in this mode (missing history is reported as unavailable). `force` shows demo data for everything; `off` never does |
 

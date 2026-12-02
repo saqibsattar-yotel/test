@@ -5,7 +5,7 @@
 import { XMLParser } from "fast-xml-parser";
 import { hashString } from "@terminal/core";
 import { fetchText } from "../lib/http";
-import { logger } from "../lib/logger";
+import { clearReported, logger, reportOnce } from "../lib/logger";
 
 const log = logger("news");
 
@@ -31,6 +31,12 @@ interface FeedDef {
   topics: NewsTopic[];
 }
 
+/**
+ * Feeds that publishers offer for syndication and that carry dated news. Two earlier entries were dropped:
+ * MINING.com refuses automated readers (HTTP 403), and the World Gold Council's site feed lists its web
+ * pages (section pages, webinar invitations), not news. Gold and silver headlines come from the two FX
+ * publishers below.
+ */
 export const FEEDS: FeedDef[] = [
   { url: "https://www.coindesk.com/arc/outboundfeeds/rss/", publisher: "CoinDesk", topics: ["crypto"] },
   { url: "https://cointelegraph.com/rss", publisher: "Cointelegraph", topics: ["crypto"] },
@@ -38,12 +44,26 @@ export const FEEDS: FeedDef[] = [
   { url: "https://decrypt.co/feed", publisher: "Decrypt", topics: ["crypto"] },
   { url: "https://www.fxstreet.com/rss/news", publisher: "FXStreet", topics: ["gold", "macro"] },
   { url: "https://www.fxempire.com/api/v1/en/articles/rss/news", publisher: "FXEmpire", topics: ["gold", "macro"] },
-  { url: "https://www.mining.com/feed/", publisher: "MINING.com", topics: ["gold"] },
-  { url: "https://www.gold.org/rss.xml", publisher: "World Gold Council", topics: ["gold"] },
   { url: "https://www.federalreserve.gov/feeds/press_all.xml", publisher: "Federal Reserve", topics: ["macro"] },
 ];
 
-const parser = new XMLParser({ ignoreAttributes: false, cdataPropName: "__cdata", parseTagValue: false });
+/**
+ * Entities are not expanded by the XML parser: that removes the whole class of entity-expansion attacks,
+ * and its limit of 1,000 expansions per document rejected legitimate feeds whose descriptions are escaped
+ * HTML (the World Gold Council feed has about 3,000 of them). Character references are decoded below instead.
+ */
+const parser = new XMLParser({ ignoreAttributes: false, cdataPropName: "__cdata", parseTagValue: false, processEntities: false });
+
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", ndash: "–", mdash: "—", hellip: "…", euro: "€", pound: "£", copy: "©", reg: "®", trade: "™" };
+
+/** Decodes character references (`&amp;`, `&#8217;`, `&#x2019;` and a few common named ones) in one pass. Unknown ones are left as written. */
+export function decodeEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});/gi, (whole: string, ref: string) => {
+    if (ref[0] !== "#") return NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
+    const code = ref[1] === "x" || ref[1] === "X" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : whole;
+  });
+}
 
 function text(v: unknown): string {
   if (v === null || v === undefined) return "";
@@ -57,15 +77,9 @@ function text(v: unknown): string {
   return String(v);
 }
 
+/** Plain text of a feed field: escaped markup is unescaped first, tags are dropped, then what the markup itself had escaped is decoded. */
 function strip(html: string): string {
-  return html
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
+  return decodeEntities(decodeEntities(html).replace(/<[^>]+>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -92,7 +106,7 @@ export function parseFeed(xml: string, def: FeedDef): NewsItem[] {
   for (const it of items) {
     const title = strip(text(it.title));
     const linkRaw = it.link;
-    const link = Array.isArray(linkRaw) ? text(linkRaw[0]) : text(linkRaw);
+    const link = decodeEntities(Array.isArray(linkRaw) ? text(linkRaw[0]) : text(linkRaw)).trim();
     const dateRaw = text(it.pubDate ?? it.published ?? it.updated ?? it["dc:date"]);
     const publishedAt = Date.parse(dateRaw);
     if (!title || !link || !Number.isFinite(publishedAt)) continue;
@@ -107,10 +121,14 @@ export async function fetchAllNews(): Promise<{ items: NewsItem[]; failed: strin
   const items: NewsItem[] = [];
   const failed: string[] = [];
   results.forEach((r, i) => {
-    if (r.status === "fulfilled") items.push(...r.value);
-    else {
-      failed.push(FEEDS[i].publisher);
-      log.warn(`feed failed: ${FEEDS[i].publisher}`, r.reason);
+    const { publisher } = FEEDS[i];
+    if (r.status === "fulfilled") {
+      items.push(...r.value);
+      clearReported(`news-feed:${publisher}`);
+    } else {
+      failed.push(publisher);
+      // The page lists the feeds that failed on every load; the terminal is told once an hour per feed.
+      reportOnce(`news-feed:${publisher}`, () => log.warn(`news feed failed: ${publisher} (${r.reason instanceof Error ? r.reason.message : String(r.reason)})`), 3_600_000);
     }
   });
   const seen = new Set<string>();

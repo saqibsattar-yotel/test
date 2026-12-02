@@ -59,7 +59,9 @@ Gold and silver are one feature with two instances, not two features. `METALS` i
 else is keyed by it:
 
 - **Data**: `services/metals.ts` builds every series, quote and verification for a `MetalId`.
-  The archive downloader gives the metals priority over the dollar-index FX files, orders them
+  The archive downloader keeps its files in a per-user cache folder shared by every copy of the
+  project (`config.archiveCacheDir`), gives the metals priority over FX files (which are only
+  downloaded with `DOLLAR_INDEX_HISTORY=archive`), orders them
   by kind of file (prices and intraday charts, then hourly, then daily history) with gold ahead
   of silver inside each kind, and reports progress per metal.
 - **API**: the same endpoints exist under both names, registered in a loop

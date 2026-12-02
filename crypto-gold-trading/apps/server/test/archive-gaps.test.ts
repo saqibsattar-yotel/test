@@ -6,6 +6,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Candle } from "@terminal/core";
 
+// These tests cover the dollar-index history built from the FX archive, which is an option (the default is ECB reference rates).
+vi.hoisted(() => void (process.env.DOLLAR_INDEX_HISTORY = "archive"));
+
 const archive = vi.hoisted(() => ({ goldMissing: 2, silverMissing: 1, fxMissing: 3 }));
 
 const MIN = 60_000;
@@ -48,9 +51,9 @@ vi.mock("../src/providers/swissquote", async (importOriginal) => {
 });
 
 import { isWarming } from "../src/lib/warming";
-import { market } from "../src/services/market";
+import { gapWarning, market } from "../src/services/market";
 import { getDxy, getWarmupStatus } from "../src/services/metals";
-import { getSetupsFor } from "../src/services/analysis";
+import { getSetupsFor, loadCandles } from "../src/services/analysis";
 
 describe("history with gaps", () => {
   beforeAll(() => {
@@ -100,6 +103,16 @@ describe("history with gaps", () => {
     expect(plan.status).toBe("NO TRADE");
     expect(plan.rationale.join(" ")).toContain("still has gaps");
     expect(plan.rationale.join(" ")).toContain("No setup is generated on incomplete data");
+  });
+
+  it("says so once per asset, not once per timeframe a page loads", async () => {
+    const loaded = await settle(loadCandles("XAUUSD", ["15m", "1h", "4h", "1d"]), 6000);
+    expect(loaded.error).toBeNull();
+    const gaps = loaded.value!.warnings.filter((w) => w.includes("could not be downloaded yet"));
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toMatch(/^XAU\/USD (15m|1h|4h|1d)(, (15m|1h|4h|1d))* and (15m|1h|4h|1d): part of the price history/);
+    expect(gaps[0]).toContain("setups are withheld");
+    expect(gapWarning("XAU/USD", ["15m", "1h", "4h"])).toBe("XAU/USD 15m, 1h and 4h: part of the price history could not be downloaded yet, so these series have gaps. They are completed automatically; setups are withheld until then.");
   });
 
   it("flags silver gaps on their own, the same way", async () => {

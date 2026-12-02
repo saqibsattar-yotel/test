@@ -27,9 +27,9 @@ crypto, gold and silver markets. Where thresholds or weights were preserved they
 ## Data sources
 
 Binance public market data, CoinGecko free API, alternative.me Fear & Greed, the Dukascopy
-historical data feed (spot gold, spot silver and FX history), Swissquote's public quote feed
+historical data feed (spot gold and spot silver history; FX history only when chosen), Swissquote's public quote feed
 (live spot gold, spot silver and FX), gold-api.com (independent spot cross-check for gold and
-silver), US Treasury daily yield-curve feeds, ECB reference rates via Frankfurter, Forex
+silver), US Treasury daily rate files, ECB reference rates via Frankfurter, Forex
 Factory weekly calendar feed, publisher RSS feeds, and optionally Twelve Data, FRED and the
 Anthropic API.
 Each payload in the UI names its provider and timestamp. Check each provider's terms for

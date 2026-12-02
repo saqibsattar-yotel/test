@@ -67,6 +67,11 @@ export interface Loaded<T> {
   ttlMs: number;
   /** False when the value has known gaps because some downloads failed. Defaults to true. */
   complete?: boolean;
+  /**
+   * Only read when `complete` is false: true when the gaps are small next to the whole. Such a first value is
+   * served at once, flagged `incomplete`, instead of being held back until `partialAllowedAt`.
+   */
+  minorGaps?: boolean;
 }
 
 export interface WarmSeriesOptions {
@@ -75,8 +80,8 @@ export interface WarmSeriesOptions {
   /** How long a caller waits for a refresh when a previous value exists. */
   staleWaitMs?: number;
   /**
-   * A first value that has gaps is held back until this time while the missing parts are retried;
-   * callers keep getting WarmingError meanwhile. Infinity means a gappy first value is never published.
+   * A first value that has more than minor gaps is held back until this time while the missing parts are
+   * retried; callers keep getting WarmingError meanwhile. Infinity means such a value is never published.
    * Defaults to "publish immediately".
    */
   partialAllowedAt?: () => number;
@@ -91,8 +96,9 @@ export interface WarmSeriesOptions {
  *    otherwise get the previous value, so a slow refresh never delays a response;
  *  - with no value at all the caller waits at most `waitMs`, then gets WarmingError while the first
  *    load continues, so a later call finds it done;
- *  - a first value with gaps is not served as if it were whole: it is rebuilt on a timer until it is
- *    complete, or published flagged `incomplete` once `partialAllowedAt` has passed;
+ *  - a first value with gaps is not served as if it were whole: with minor gaps it is published at once,
+ *    flagged `incomplete`; otherwise it is rebuilt on a timer until it is complete, or published flagged
+ *    `incomplete` once `partialAllowedAt` has passed;
  *  - a value that was published with gaps keeps being rebuilt in the background until it is whole,
  *    whether or not anyone asks for it again (so "incomplete" never outlives the missing parts).
  */
@@ -105,6 +111,8 @@ export class WarmSeries<T> {
   /** Pending background rebuild of a value that was published with gaps. */
   private completionTimer: ReturnType<typeof setTimeout> | null = null;
   private nextBuildAt = 0;
+  /** A first value with gaps has been built and is being held back while its missing parts are retried. */
+  private heldBack = false;
   private readonly retryAfterFailureMs: number;
   private readonly staleWaitMs: number;
   private readonly partialAllowedAt: () => number;
@@ -171,11 +179,13 @@ export class WarmSeries<T> {
         (loaded) => {
           this.lastError = null;
           const complete = loaded.complete !== false;
-          if (complete || this.value !== undefined || Date.now() >= this.partialAllowedAt()) {
+          if (complete || this.value !== undefined || loaded.minorGaps === true || Date.now() >= this.partialAllowedAt()) {
+            this.heldBack = false;
             this.publish(loaded, complete);
             return;
           }
-          // A first value with gaps: hold it back and try again shortly (the downloader paces the real retries).
+          // A first value with large gaps: hold it back and try again shortly (the downloader paces the real retries).
+          this.heldBack = true;
           this.nextBuildAt = Date.now() + this.rebuildMs;
           if (!this.rebuildTimer) {
             this.rebuildTimer = setTimeout(() => {
@@ -223,6 +233,7 @@ export class WarmSeries<T> {
     } finally {
       this.waiters.delete(waiter);
     }
-    throw new WarmingError(`${this.describe} is being downloaded for the first time on this machine. It is cached afterwards.`);
+    // Held back for its gaps is not "the first time on this machine": most of it may have come from the cache.
+    throw new WarmingError(this.heldBack ? `${this.describe} is still being downloaded: part of it has not arrived yet.` : `${this.describe} is being downloaded for the first time on this machine. It is cached afterwards.`);
   }
 }

@@ -21,6 +21,7 @@ import {
   validateCandles,
   isMetalClass,
   metalInfo,
+  resolveAsset,
   type CryptoRegimeResult,
   type MetalRegimeResult,
   type MtfResult,
@@ -35,7 +36,7 @@ import {
 import { cache } from "../lib/cache";
 import { logger } from "../lib/logger";
 import { isWarming } from "../lib/warming";
-import { market, CANDLE_LIMITS } from "./market";
+import { market, CANDLE_LIMITS, gapWarning } from "./market";
 import { assets } from "./assets";
 
 const log = logger("analysis");
@@ -53,10 +54,15 @@ export async function loadCandles(assetId: AssetId, tfs: Timeframe[]): Promise<A
   const byTf: AssetCandles["byTf"] = {};
   const sources: AssetCandles["sources"] = {};
   const warnings: string[] = [];
+  // Gaps are reported once for all the timeframes they affect, and no warning is repeated word for word.
+  const gappy = results.filter((r) => r.source.incomplete).map((r) => r.timeframe);
+  const symbol = resolveAsset(assetId).symbol;
+  const perTimeframe = new Set(gappy.map((tf) => gapWarning(symbol, [tf])));
+  if (gappy.length) warnings.push(gapWarning(symbol, gappy));
   results.forEach((r) => {
     byTf[r.timeframe] = r.candles;
     sources[r.timeframe] = r.source;
-    warnings.push(...r.warnings);
+    for (const w of r.warnings) if (!perTimeframe.has(w) && !warnings.includes(w)) warnings.push(w);
   });
   return { byTf, sources, warnings };
 }

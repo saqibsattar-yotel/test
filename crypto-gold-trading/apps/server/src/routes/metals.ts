@@ -25,7 +25,7 @@ const FUTURES: Record<Metal, { kind: string; note: string }> = {
 export async function metalRoutes(app: FastifyInstance) {
   app.get("/api/market/dxy", async () => {
     const d = await getDxy();
-    return { value: d.value, ts: d.ts, quality: d.quality, source: d.source, components: d.components, archiveLastClose: d.archiveLastClose, computedVsArchivePct: d.computedVsArchivePct, history1h: d.history1h.slice(-300), history1d: d.history1d.slice(-400), warming: d.historyWarming, archive: getWarmupStatus().archive.other };
+    return { value: d.value, ts: d.ts, quality: d.quality, source: d.source, components: d.components, archiveLastClose: d.archiveLastClose, computedVsArchivePct: d.computedVsArchivePct, history1h: d.history1h.slice(-300), history1d: d.history1d.slice(-400), historySource: d.historySource, warming: d.historyWarming, archive: getWarmupStatus().archive.other };
   });
 
   app.get("/api/market/metals/ratio", async () => getGoldSilverRatio());

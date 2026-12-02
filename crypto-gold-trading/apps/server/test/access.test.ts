@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import WebSocket from "ws";
-import { buildServer } from "../src/server";
+import { buildServer, wantsAppShell } from "../src/server";
 import { parseAllowedOrigins } from "../src/lib/origin-guard";
 
 const LOCAL = "http://localhost:5173";
@@ -108,5 +108,18 @@ describe("API access control with ALLOWED_ORIGINS", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("addresses that match no route and no file", () => {
+  it("gives page addresses the app shell, because pages are routed in the browser", () => {
+    for (const url of ["/", "/gold", "/silver", "/intelligence?tab=news", "/journal/", "/setups?asset=XAUUSD&tf=4h", "/intelligence?file=report.pdf"]) expect(wantsAppShell("GET", url), url).toBe(true);
+    expect(wantsAppShell("HEAD", "/gold")).toBe(true);
+  });
+
+  it("answers everything else with not found: API paths, missing files, requests that are not page loads", () => {
+    for (const url of ["/api/nope", "/api", "/ws/unknown", "/assets/index-old123.js", "/assets/chunk", "/favicon.ico", "/robots.txt", "/..%2f..%2fpackage.json", "/data/settings.json?x=1", "/.env"]) expect(wantsAppShell("GET", url), url).toBe(false);
+    expect(wantsAppShell("POST", "/gold")).toBe(false);
+    expect(wantsAppShell("DELETE", "/")).toBe(false);
   });
 });

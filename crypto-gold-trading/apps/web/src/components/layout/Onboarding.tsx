@@ -87,7 +87,7 @@ export function Onboarding() {
             <p>
               Dollar index:{" "}
               <Badge tone="neutral" size="sm">
-                {features.data?.macro.dollarIndex === "ice-formula-dukascopy+swissquote" ? "ICE formula on bank FX quotes" : features.data?.macro.dollarIndex}
+                {features.data?.macro.dollarIndex?.startsWith("ice-formula") ? "ICE formula on bank FX quotes" : features.data?.macro.dollarIndex}
               </Badge>{" "}
               · Yields:{" "}
               <Badge tone="neutral" size="sm">

@@ -4,6 +4,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { ArchiveHttpError, ArchiveMiss, DukascopyClient, type ArchiveOptions } from "../src/providers/dukascopy";
 
@@ -222,6 +224,124 @@ describe("archive client: slowing down when the archive limits downloads", () =>
   });
 });
 
+describe("archive client: the archive says \"too many requests\"", () => {
+  beforeEach(() => vi.useFakeTimers({ now: NOW }));
+  afterEach(() => vi.useRealTimers());
+
+  it("stops every download at the first HTTP 429 and stays away for five minutes", async () => {
+    let limited = true;
+    const { client, calls, logs } = setup((path) => (limited ? new ArchiveHttpError(429, path) : null));
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => settle(client.dayMinuteFile("XAUUSD", day(i + 2), NOW))));
+    expect(results.every((r) => !r.ok)).toBe(true);
+    // Three were already on their way when the first refusal came back; the other five were never requested.
+    expect(calls).toHaveLength(3);
+    expect(client.progress().state).toBe("paused");
+    expect(client.progress().resumesAt).toBe(NOW + 5 * 60_000);
+    expect(logs.filter((l) => l.level === "warn").map((l) => l.message)).toEqual([expect.stringContaining("HTTP 429")]);
+
+    limited = false;
+    await tick(5 * 60_000 - 1);
+    await settle(client.dayMinuteFile("XAUUSD", day(9), NOW));
+    expect(calls).toHaveLength(3); // still paused: nothing is asked for
+    await tick(1);
+    expect((await settle(client.dayMinuteFile("XAUUSD", day(9), NOW))).ok).toBe(true);
+    expect(calls).toHaveLength(4);
+    client.dispose();
+  });
+
+  it("waits longer than five minutes when the archive asks for it", async () => {
+    const { client } = setup((path) => new ArchiveHttpError(429, path, 20 * 60_000));
+    await settle(client.dayMinuteFile("XAUUSD", day(2), NOW));
+    expect(client.progress().resumesAt).toBe(NOW + 20 * 60_000);
+    client.dispose();
+  });
+});
+
+describe("archive client: files kept on disk", () => {
+  const fixture = fs.readFileSync(fileURLToPath(new URL("./fixtures/XAUUSD_2026-10_hour.bi5", import.meta.url)));
+  let dir: string;
+  beforeEach(() => (dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "archive-cache-test-"))));
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cached = (root: string) => nodePath.join(root, "XAUUSD", "2026_09_BID_candles_hour_1.bi5.json");
+
+  it("downloads a completed period once: a second client (another copy of the project) reads it from the shared folder", async () => {
+    const shared = nodePath.join(dir, "shared");
+    const first = setup(() => fixture, { cacheDir: shared });
+    expect(await first.client.monthHourFile("XAUUSD", 2026, 9, NOW)).toHaveLength(504);
+    expect(first.calls).toHaveLength(1);
+    expect(fs.existsSync(cached(shared))).toBe(true);
+    expect(fs.readdirSync(nodePath.join(shared, "XAUUSD"))).toEqual(["2026_09_BID_candles_hour_1.bi5.json"]); // no temporary file left behind
+
+    const second = setup(() => new Error("must not be downloaded again"), { cacheDir: shared });
+    expect(await second.client.monthHourFile("XAUUSD", 2026, 9, NOW)).toHaveLength(504);
+    expect(second.calls).toHaveLength(0);
+    expect(second.client.progress().gold.total).toBe(0); // nothing was needed from the network
+  });
+
+  it("reads files an earlier version kept inside the project, and copies them to the shared folder", async () => {
+    const shared = nodePath.join(dir, "shared");
+    const inProject = nodePath.join(dir, "project", "data", "cache", "dukascopy");
+    const old = setup(() => fixture, { cacheDir: inProject });
+    await old.client.monthHourFile("XAUUSD", 2026, 9, NOW);
+
+    const upgraded = setup(() => new Error("must not be downloaded again"), { cacheDir: shared, fallbackCacheDirs: [inProject] });
+    const candles = await upgraded.client.monthHourFile("XAUUSD", 2026, 9, NOW);
+    expect(candles).toHaveLength(504);
+    expect(upgraded.calls).toHaveLength(0);
+    await vi.waitFor(() => expect(fs.existsSync(cached(shared))).toBe(true));
+    expect(JSON.parse(fs.readFileSync(cached(shared), "utf8")).candles).toHaveLength(504);
+  });
+
+  it("keeps working, and says so once, when the folder cannot be written", async () => {
+    const blocked = nodePath.join(dir, "not-a-folder");
+    fs.writeFileSync(blocked, "a file where the cache folder should be");
+    const { client, logs } = setup(() => fixture, { cacheDir: blocked });
+    expect(await client.monthHourFile("XAUUSD", 2026, 9, NOW)).toHaveLength(504);
+    expect(await client.monthHourFile("XAUUSD", 2026, 8, NOW)).toHaveLength(504);
+    const warnings = logs.filter((l) => l.level === "warn");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].message).toContain("ARCHIVE_CACHE_DIR");
+  });
+
+  it("keeps to a pause that an earlier process ran into, instead of asking the archive again after a restart", async () => {
+    const shared = nodePath.join(dir, "shared");
+    const before = setup((path) => new ArchiveHttpError(429, path), { cacheDir: shared });
+    await settle(before.client.dayMinuteFile("XAUUSD", day(2), NOW));
+    const resumesAt = before.client.progress().resumesAt as number;
+    expect(resumesAt).toBeGreaterThan(Date.now() + 4 * 60_000);
+    await vi.waitFor(() => expect(fs.existsSync(nodePath.join(shared, "paused.json"))).toBe(true));
+    before.client.dispose();
+
+    // The server restarts (or a second copy of the project starts) while the pause is still running.
+    const after = setup(() => fixture, { cacheDir: shared });
+    const results = await Promise.all([2, 3, 4, 5].map((n) => settle(after.client.dayMinuteFile("XAUUSD", day(n), NOW))));
+    expect(results.every((r) => !r.ok && r.error instanceof ArchiveMiss)).toBe(true);
+    expect(after.calls).toHaveLength(0); // nothing was asked of the archive
+    expect(after.client.progress()).toMatchObject({ state: "paused", resumesAt });
+    expect(after.logs.filter((l) => l.level === "warn")).toEqual([]);
+    expect(after.logs.filter((l) => l.level === "info").map((l) => l.message)).toEqual([expect.stringContaining("stay paused")]);
+    after.client.dispose();
+  });
+
+  it("ignores a pause that is over, and forgets it once downloads are back to normal", async () => {
+    const shared = nodePath.join(dir, "shared");
+    fs.mkdirSync(shared, { recursive: true });
+    fs.writeFileSync(nodePath.join(shared, "paused.json"), JSON.stringify({ until: Date.now() - 1000, pausesWithoutProgress: 3, pace: 4000 }));
+    const { client, calls } = setup(() => fixture, { cacheDir: shared });
+    expect((await settle(client.monthHourFile("XAUUSD", 2026, 9, NOW))).ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(client.progress().state).toBe("ok");
+    client.dispose();
+  });
+
+  it("never stores a period that is still changing", async () => {
+    const shared = nodePath.join(dir, "shared");
+    const { client } = setup(() => fixture, { cacheDir: shared });
+    await client.monthHourFile("XAUUSD", 2026, 10, NOW); // November 2026 is the current month at NOW
+    expect(fs.existsSync(shared)).toBe(false);
+  });
+});
+
 describe("archive client: pacing and priorities", () => {
   beforeEach(() => vi.useFakeTimers({ now: NOW }));
   afterEach(() => vi.useRealTimers());
@@ -311,8 +431,25 @@ describe("archive client: what is requested", () => {
     const { client, logs } = setup((path) => (path.includes("/10/09/") || path.includes("/10/06/") ? refuse(path) : null));
     const build = await client.minuteSeries("XAUUSD", NOW - 6 * DAY, NOW, { today: false });
     expect(build.missing).toBe(2);
+    expect(build.missingMs).toBe(2 * DAY);
     expect(logs.filter((l) => l.level !== "debug")).toEqual([]);
     expect(client.progress().gold).toEqual({ total: 5, done: 3, failing: 2 });
+  });
+});
+
+describe("archive client: how much a series is missing", () => {
+  it("says how much time the refused files cover, so an hour's gap can be told from a month's", async () => {
+    const newestHour = setup((path) => (path.endsWith("/11h_ticks.bi5") ? refuse(path) : null));
+    expect(await newestHour.client.minuteSeries("XAUUSD", NOW - 3 * DAY, NOW)).toMatchObject({ missing: 1, missingMs: 3_600_000 });
+
+    const october = setup((path) => (path.endsWith("/09/BID_candles_hour_1.bi5") ? refuse(path) : null));
+    expect(await october.client.hourlySeries("XAUUSD", 2, NOW, { today: false })).toMatchObject({ missing: 1, missingMs: 30 * DAY });
+
+    const lastYear = setup((path) => (path.endsWith("/2025/BID_candles_day_1.bi5") ? refuse(path) : null));
+    expect(await lastYear.client.dailySeries("XAUUSD", 2, NOW, { today: false })).toMatchObject({ missing: 1, missingMs: 365 * DAY });
+
+    const whole = setup(() => null);
+    expect(await whole.client.recentDailySeries("XAUUSD", 2, NOW, { today: false })).toMatchObject({ missing: 0, missingMs: 0 });
   });
 });
 
